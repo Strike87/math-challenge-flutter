@@ -69,6 +69,21 @@ Flutter-worker availability policy:
 - this availability fallback does not weaken parity, testing,
   regression-review, scope, or commit requirements.
 
+### Temporary MD3-UX-ACC direct-execution exception (RELEASE-EXEC-01)
+
+Only after the exact amendment has passed its applicable governance review,
+been separately authorized, merged, verified on main with required CI, and
+explicitly activated by the owner, the root coordinator may act as the
+implementation worker for the remaining MD3-UX-ACC presentation corrections
+when documented preferred and supported fallback worker attempts cannot
+produce a usable result. This is an explicit, disclosed exception to the
+worker-delegation and worker-unavailability stop rules above, solely for the
+scope, conditions and expiration in [RELEASE-EXEC-01](docs/egm/RELEASE_EXEC_01.md).
+It is not permission to self-review as independent, bypass review or testing,
+expand scope, or implement high-risk or GameBrain work. The rest of this file
+remains in force. If this exception is inactive, expired, or its conditions
+are not met, the ordinary delegation and stop rules apply.
+
 Parity-reasoner availability policy:
 
 - use `parity_reasoner` with its configured preferred model when available;
