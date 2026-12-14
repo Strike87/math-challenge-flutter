@@ -589,6 +589,98 @@ void main() {
       }
     });
 
+    for (final size in [const Size(320, 568), const Size(844, 390)]) {
+      for (final dark in [false, true]) {
+        testWidgets(
+            'Avatar Builder large text keeps picker and actions reachable '
+            '$size dark=$dark', (tester) async {
+          final state = await _makeState();
+          final originalErrorHandler = FlutterError.onError;
+          final diagnostics = <String>[];
+          FlutterError.onError = (details) {
+            diagnostics.add(details.toString());
+            originalErrorHandler?.call(details);
+          };
+          try {
+            _setTestView(tester, size);
+            if (state.settings.dark != dark) state.settings.toggleDark();
+            state.showAvatarBuilder(1);
+            await tester.pumpWidget(
+              _modalHost(state, size: size, textScale: 2),
+            );
+            await tester.pumpAndSettle();
+            final outerScroll =
+                find.byKey(const Key('avatar-builder-compact-scroll'));
+            expect(outerScroll, findsOneWidget);
+            expect(find.byType(SingleChildScrollView), findsOneWidget);
+            expect(find.byKey(const Key('avatar-builder-picker')),
+                findsOneWidget);
+            expect(tester.takeException(), isNull,
+                reason: diagnostics.join('\n\n'));
+
+            final hatChoice = find.descendant(
+              of: find.byKey(const Key('avatar-hat-grid')),
+              matching: find.text('🎓'),
+            );
+            await _expectAvatarChoiceReachable(
+              tester,
+              size: size,
+              tab: 'Hat',
+              grid: const Key('avatar-hat-grid'),
+              choice: hatChoice,
+            );
+            await tester.tap(hatChoice);
+            await tester.pump();
+            expect(state.builderAvatar.hat, '🎓');
+
+            for (final label in ['Save Avatar', 'Cancel']) {
+              final action = find.ancestor(
+                of: find.text(label),
+                matching: find.byType(InkWell),
+              );
+              await tester.ensureVisible(action);
+              await tester.pumpAndSettle();
+              final rect = tester.getRect(action);
+              expect(rect.width, greaterThanOrEqualTo(48));
+              expect(rect.height, greaterThanOrEqualTo(48));
+              expect(action.hitTestable(), findsOneWidget);
+            }
+            await tester.tap(find.text('Cancel'));
+            await tester.pumpAndSettle();
+            expect(state.currentModal, GameModal.none);
+            expect(state.p[1].avatar.custom?.hat, isNot('🎓'));
+
+            state.showAvatarBuilder(1);
+            await tester.pumpAndSettle();
+            final baseChoice = find.descendant(
+              of: find.byKey(const Key('avatar-base-grid')),
+              matching: find.text('🐱'),
+            );
+            await _expectAvatarChoiceReachable(
+              tester,
+              size: size,
+              tab: 'Base',
+              grid: const Key('avatar-base-grid'),
+              choice: baseChoice,
+            );
+            await tester.tap(baseChoice);
+            await tester.pump();
+            await tester.ensureVisible(find.text('Save Avatar'));
+            await tester.pumpAndSettle();
+            await tester.tap(find.text('Save Avatar'));
+            await tester.pumpAndSettle();
+            expect(state.currentModal, GameModal.none);
+            expect(state.p[1].avatar.custom?.base, '🐱');
+            expect(tester.takeException(), isNull,
+                reason: diagnostics.join('\n\n'));
+          } finally {
+            FlutterError.onError = originalErrorHandler;
+            state.dispose();
+          }
+        });
+      }
+    }
+
     testWidgets('Avatar Builder keeps the tall portrait picker layout',
         (tester) async {
       final state = await _makeState();
@@ -1182,6 +1274,81 @@ void main() {
         state.dispose();
       }
     });
+
+    // 05F-01 representative default/custom header coverage; the complete
+    // 17-consumer matrix remains a separate 05F-03 task.
+    for (final size in [
+      const Size(320, 568),
+      const Size(390, 844),
+      const Size(844, 390),
+    ]) {
+      for (final scale in [1.0, 1.5, 2.0]) {
+        for (final dark in [false, true]) {
+          testWidgets('05F-01 headers $size @ ${scale}x dark=$dark',
+              (tester) async {
+            final state = await _makeState({'mc_dark': dark});
+            state.settings.load(
+              dark: dark,
+              sound: false,
+              vibration: false,
+              dyslexia: false,
+              colorblind: false,
+              lowPerf: true,
+              reduceMotion: true,
+              animSpeed: 1,
+            );
+            try {
+              _setTestView(tester, size);
+              const safe = EdgeInsets.fromLTRB(8, 18, 12, 14);
+              for (final modal in [
+                GameModal.highScore,
+                GameModal.skillDashboard,
+              ]) {
+                state.showModal(modal);
+                await tester.pumpWidget(
+                  _modalHost(
+                    state,
+                    size: size,
+                    textScale: scale,
+                    safePadding: safe,
+                  ),
+                );
+                await tester.pumpAndSettle();
+                expect(state.settings.dark, dark);
+                final shell = find.byType(ModalShell);
+                final bounds = tester.getRect(shell);
+                expect(bounds.left, greaterThanOrEqualTo(safe.left));
+                expect(bounds.top, greaterThanOrEqualTo(safe.top));
+                expect(bounds.right, lessThanOrEqualTo(size.width - safe.right));
+                expect(bounds.bottom,
+                    lessThanOrEqualTo(size.height - safe.bottom));
+                final title = find.text(modal == GameModal.highScore
+                    ? 'Hall of Fame'
+                    : 'Skills Dashboard');
+                expect(title, findsOneWidget);
+                await _expectReachableInsideModal(tester, title);
+                if (modal == GameModal.highScore) {
+                  final subtitle = find.text('Your best Math Challenge runs');
+                  expect(subtitle, findsOneWidget);
+                  expect(tester.widget<Text>(title).softWrap, isTrue);
+                  expect(tester.widget<Text>(title).maxLines, isNull);
+                  expect(tester.widget<Text>(subtitle).softWrap, isTrue);
+                  expect(tester.widget<Text>(subtitle).maxLines, isNull);
+                  await _expectReachableInsideModal(tester, subtitle);
+                } else {
+                  await _expectReachableInsideModal(
+                      tester, find.text('YOUR SKILLS'));
+                }
+                expect(tester.takeException(), isNull);
+                await _closeResponsiveModal(tester, state, 'Close');
+              }
+            } finally {
+              state.dispose();
+            }
+          });
+        }
+      }
+    }
 
     testWidgets('modal shell remains scrollable on compact viewports',
         (tester) async {
@@ -1838,6 +2005,7 @@ Widget _modalHost(
   Size size = const Size(390, 700),
   EdgeInsets viewInsets = EdgeInsets.zero,
   double textScale = 1,
+  EdgeInsets safePadding = EdgeInsets.zero,
 }) {
   return MultiProvider(
     providers: [
@@ -1856,6 +2024,8 @@ Widget _modalHost(
         data: MediaQueryData(
           size: size,
           viewInsets: viewInsets,
+          padding: safePadding,
+          viewPadding: safePadding,
           textScaler: TextScaler.linear(textScale),
         ),
         child: const Scaffold(

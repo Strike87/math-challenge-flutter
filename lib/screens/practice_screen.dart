@@ -32,7 +32,7 @@ class PracticeScreen extends StatelessWidget {
                       icon: Icon(Icons.arrow_back_rounded, color: s.text),
                     ),
                     Expanded(
-                      child: Text(
+                      child: SetupWordFitText(
                         'Practice',
                         style: TextStyle(
                           color: s.text,
