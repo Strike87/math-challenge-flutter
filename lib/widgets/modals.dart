@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
@@ -94,21 +95,32 @@ class _ModalRouterState extends State<ModalRouter> {
               dismissible: false,
             ),
             Padding(
-              padding: EdgeInsets.only(
-                bottom: MediaQuery.viewInsetsOf(context).bottom,
-              ),
-              child: Center(
-                child: Container(
-                  constraints:
-                      const BoxConstraints(maxWidth: 480, maxHeight: 720),
-                  margin: EdgeInsets.all(
-                    gs.currentModal == GameModal.win &&
-                            _compactResultLayout(context)
-                        ? 12
-                        : 24,
-                  ),
-                  child: _pickModal(gs, context),
-                ),
+              // padding is the unconsumed safe area; viewInsets covers the
+              // obscured area. Their sum avoids counting a keyboard twice.
+              padding: MediaQuery.paddingOf(context) +
+                  MediaQuery.viewInsetsOf(context),
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final margin = gs.currentModal == GameModal.win &&
+                          _compactResultLayout(context)
+                      ? 12.0
+                      : 24.0;
+                  return Center(
+                    child: Container(
+                      constraints: const BoxConstraints(
+                        maxWidth: 480,
+                        maxHeight: 720,
+                      ),
+                      margin: EdgeInsets.symmetric(
+                        horizontal: math.min(margin, constraints.maxWidth / 12),
+                        vertical: constraints.maxHeight < 260
+                            ? math.min(margin, constraints.maxHeight / 20)
+                            : margin,
+                      ),
+                      child: _pickModal(gs, context),
+                    ),
+                  );
+                },
               ),
             ),
           ],
@@ -801,31 +813,47 @@ class _OperationQuestTrail extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  heading,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: s.text,
-                    fontFamily: AppFonts.headFor(s),
-                    fontSize: 17,
-                    fontWeight: FontWeight.w900,
-                    height: 1,
-                  ),
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final stacked = constraints.maxWidth < 290 ||
+                  MediaQuery.textScalerOf(context).scale(16) >= 24;
+              final headingText = Text(
+                heading,
+                maxLines: stacked ? 2 : 1,
+                softWrap: stacked,
+                overflow: stacked ? TextOverflow.visible : TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: s.text,
+                  fontFamily: AppFonts.headFor(s),
+                  fontSize: 17,
+                  fontWeight: FontWeight.w900,
+                  height: 1.1,
                 ),
-              ),
-              const SizedBox(width: 8),
-              _OperationQuestTrailProgress(
+              );
+              final progress = _OperationQuestTrailProgress(
                 clearedStages: clearedStages,
                 stageCount: stages.length,
                 earnedStars: earnedStars,
                 possibleStars: possibleStars,
                 accent: accentColor,
-              ),
-            ],
+              );
+              return stacked
+                  ? Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        headingText,
+                        const SizedBox(height: 6),
+                        Align(alignment: Alignment.centerLeft, child: progress),
+                      ],
+                    )
+                  : Row(
+                      children: [
+                        Expanded(child: headingText),
+                        const SizedBox(width: 8),
+                        progress,
+                      ],
+                    );
+            },
           ),
           const SizedBox(height: 10),
           for (var i = 0; i < stages.length; i++) ...[
@@ -1079,7 +1107,7 @@ class _OperationQuestStageCard extends StatelessWidget {
 }
 
 /// Base modal shell with icon + title + content + actions.
-class ModalShell extends StatelessWidget {
+class ModalShell extends StatefulWidget {
   const ModalShell({
     super.key,
     required this.icon,
@@ -1090,6 +1118,8 @@ class ModalShell extends StatelessWidget {
     this.iconWidget,
     this.header,
     this.scrollChild = true,
+    this.wholeShellScrollWhenConstrained = false,
+    this.ownedBodyScrollKey,
     this.subtitle,
     this.compact = false,
   });
@@ -1102,12 +1132,126 @@ class ModalShell extends StatelessWidget {
   final Widget? iconWidget;
   final Widget? header;
   final bool scrollChild;
+  /// Allows a bounded outer shell scroll for widgets with an internal scrollable.
+  final bool wholeShellScrollWhenConstrained;
+  // Opt-in key for a body that owns its scroll view when the shell becomes
+  // the outer viewport. This keeps a single vertical scroll owner.
+  final Key? ownedBodyScrollKey;
   final String? subtitle;
   final bool compact;
 
   @override
+  State<ModalShell> createState() => _ModalShellState();
+}
+
+class _ModalShellState extends State<ModalShell> {
+  // Keep the same header, body, scroll position and actions when an inset
+  // moves the shell between the pinned and whole-shell scrolling layouts.
+  final _headerKey = GlobalKey();
+  final _bodyKey = GlobalKey();
+  final _actionsKey = GlobalKey();
+
+  Size _measure(BuildContext context, String text, TextStyle style,
+      {double maxWidth = double.infinity}) {
+    final painter = TextPainter(
+      text: TextSpan(
+        text: text,
+        style: DefaultTextStyle.of(context).style.merge(style),
+      ),
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+    )..layout(maxWidth: math.max(1.0, maxWidth));
+    final size = painter.size;
+    painter.dispose();
+    return size;
+  }
+
+  // Estimate a conservative pinned-chrome budget from the same text styles
+  // and width as the header/footer. The fallback is a single bounded scroll
+  // view, not an unbounded Column containing another scroll view.
+  double _pinnedHeight(BuildContext context, SettingsService s, double width) {
+    final compact = widget.compact;
+    final gap = compact ? 6.0 : 14.0;
+    double headerHeight;
+    if (widget.header != null) {
+      // The existing SkillDashboardHeader uses a 44sp icon and 30sp title.
+      // Keep that custom widget intact.
+      headerHeight = MediaQuery.textScalerOf(context).scale(44) * 1.25;
+    } else {
+      final textWidth = width - (compact ? 62 : 90);
+      final titleHeight = _measure(
+        context,
+        widget.title,
+        _ModalDefaultHeader.titleStyle(s, compact),
+        maxWidth: textWidth,
+      ).height;
+      final subtitle = widget.subtitle;
+      final subtitleHeight = subtitle == null || subtitle.isEmpty
+          ? 0.0
+          : (compact ? 2.0 : 4.0) +
+              _measure(context, subtitle, _ModalDefaultHeader.subtitleStyle(s),
+                      maxWidth: textWidth)
+                  .height;
+      headerHeight =
+          math.max(compact ? 38.0 : 54.0, titleHeight + subtitleHeight) +
+              (compact ? 16 : 24);
+    }
+    if (widget.actions.isEmpty) return headerHeight + gap;
+    double runWidth = 0;
+    double runHeight = 0;
+    double actionsHeight = 0;
+    for (final action in widget.actions) {
+      final button = action is NeoButton ? action : null;
+      final padding = button?.padding ??
+          const EdgeInsets.symmetric(horizontal: 28, vertical: 13);
+      final labelSize = _measure(
+        context,
+        button?.label ?? '',
+        TextStyle(
+          fontSize: button?.fontSize ?? 16,
+          fontFamily: AppFonts.headFor(s),
+          fontWeight: FontWeight.w800,
+          letterSpacing: 0.5,
+          height: 1.05,
+        ),
+      );
+      final buttonWidth = button == null
+          ? width
+          : math.min(
+              width,
+              labelSize.width +
+                  padding.horizontal +
+                  3 +
+                  (button.icon == null ? 0 : button.fontSize + 10),
+            );
+      final buttonHeight = math.max(
+        compact ? 48.0 : 0.0,
+        math.max(
+                labelSize.height,
+                MediaQuery.textScalerOf(context).scale(button?.fontSize ?? 16) *
+                    1.15) +
+            padding.vertical +
+            3,
+      );
+      if (!compact && runWidth > 0 && runWidth + 10 + buttonWidth > width) {
+        actionsHeight += runHeight + 10;
+        runWidth = 0;
+        runHeight = 0;
+      }
+      runWidth += (runWidth == 0 ? 0 : 10) + buttonWidth;
+      runHeight = math.max(runHeight, buttonHeight);
+    }
+    return headerHeight +
+        gap * 2 +
+        actionsHeight +
+        runHeight +
+        (compact ? 7 : 13);
+  }
+
+  @override
   Widget build(BuildContext context) {
     final s = context.watch<SettingsService>();
+    final compact = widget.compact;
     final radius = BorderRadius.circular(28);
     final modal = Container(
       decoration: BoxDecoration(
@@ -1129,7 +1273,7 @@ class ModalShell extends StatelessWidget {
       ),
       clipBehavior: Clip.antiAlias,
       child: ConstrainedBox(
-        constraints: BoxConstraints(maxHeight: maxHeight ?? 600),
+        constraints: BoxConstraints(maxHeight: widget.maxHeight ?? 600),
         child: Stack(
           children: [
             Positioned(
@@ -1154,64 +1298,138 @@ class ModalShell extends StatelessWidget {
               padding: compact
                   ? const EdgeInsets.fromLTRB(12, 12, 12, 10)
                   : const EdgeInsets.fromLTRB(16, 18, 16, 16),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (header != null)
-                    header!
-                  else
-                    _ModalDefaultHeader(
-                      icon: icon,
-                      title: title,
-                      subtitle: subtitle,
-                      iconWidget: iconWidget,
-                      settings: s,
-                      compact: compact,
-                    ),
-                  SizedBox(height: compact ? 6 : 14),
-                  Flexible(
-                    fit: scrollChild ? FlexFit.loose : FlexFit.tight,
-                    child: scrollChild
-                        ? SingleChildScrollView(child: child)
-                        : child,
-                  ),
-                  if (actions.isNotEmpty) ...[
-                    SizedBox(height: compact ? 6 : 14),
-                    Container(
-                      width: double.infinity,
-                      padding: EdgeInsets.only(top: compact ? 6 : 12),
-                      decoration: BoxDecoration(
-                        border: Border(
-                          top: BorderSide(
-                            color: s.border.withValues(alpha: 0.62),
-                          ),
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final gap = compact ? 6.0 : 14.0;
+                  final ownsBodyScroll = !widget.scrollChild &&
+                      widget.ownedBodyScrollKey != null;
+                  final highTextScale =
+                      MediaQuery.textScalerOf(context).scale(16) >= 28;
+                  final needsOwnedBodyFallback = ownsBodyScroll &&
+                      highTextScale &&
+                      constraints.maxHeight < 520;
+                  final ownedBodyNeedsScroll = ownsBodyScroll &&
+                      (needsOwnedBodyFallback ||
+                          MediaQuery.sizeOf(context).height <= 568);
+                  final shellNeedsScroll = widget.scrollChild ||
+                      widget.wholeShellScrollWhenConstrained;
+                  final wholeShellScroll = constraints.hasBoundedHeight &&
+                      ((shellNeedsScroll &&
+                              constraints.maxHeight <
+                                  _pinnedHeight(
+                                          context, s, constraints.maxWidth) +
+                                      48) ||
+                          ownedBodyNeedsScroll);
+                  final modalHeader = KeyedSubtree(
+                    key: _headerKey,
+                    child: widget.header ??
+                        _ModalDefaultHeader(
+                          icon: widget.icon,
+                          title: widget.title,
+                          subtitle: widget.subtitle,
+                          iconWidget: widget.iconWidget,
+                          settings: s,
+                          compact: compact,
                         ),
-                      ),
-                      child: compact
-                          ? Row(
-                              children: [
-                                for (var i = 0; i < actions.length; i++) ...[
-                                  if (i > 0) const SizedBox(width: 8),
-                                  Expanded(
-                                    child: ConstrainedBox(
-                                      constraints: const BoxConstraints(
-                                        minHeight: 48,
-                                      ),
-                                      child: actions[i],
-                                    ),
-                                  ),
-                                ],
-                              ],
-                            )
-                          : Wrap(
-                              alignment: WrapAlignment.center,
-                              spacing: 10,
-                              runSpacing: 10,
-                              children: actions,
+                  );
+                  final modalBody = KeyedSubtree(
+                    key: _bodyKey,
+                    child: widget.child,
+                  );
+                  final modalActions = widget.actions.isEmpty
+                      ? null
+                      : KeyedSubtree(
+                          key: _actionsKey,
+                          child: Container(
+                            key: const ValueKey('modal-actions'),
+                            width: double.infinity,
+                            padding: EdgeInsets.only(top: compact ? 6 : 12),
+                            decoration: BoxDecoration(
+                              border: Border(
+                                top: BorderSide(
+                                  color: s.border.withValues(alpha: 0.62),
+                                ),
+                              ),
                             ),
-                    ),
-                  ],
-                ],
+                            child: compact
+                                ? Row(
+                                    children: [
+                                      for (var i = 0;
+                                          i < widget.actions.length;
+                                          i++) ...[
+                                        if (i > 0) const SizedBox(width: 8),
+                                        Expanded(
+                                          child: ConstrainedBox(
+                                            constraints: const BoxConstraints(
+                                              minHeight: 48,
+                                            ),
+                                            child: widget.actions[i],
+                                          ),
+                                        ),
+                                      ],
+                                    ],
+                                  )
+                                : Wrap(
+                                    alignment: WrapAlignment.center,
+                                    spacing: 10,
+                                    runSpacing: 10,
+                                    children: [
+                                      for (final action in widget.actions)
+                                        ConstrainedBox(
+                                          constraints: const BoxConstraints(
+                                            minHeight: 48,
+                                          ),
+                                          child: action,
+                                        ),
+                                    ],
+                                  ),
+                          ),
+                        );
+
+                  return Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (!wholeShellScroll) ...[
+                        modalHeader,
+                        SizedBox(height: gap),
+                      ],
+                      Flexible(
+                        key: const ValueKey('modal-body-flex'),
+                        fit: widget.scrollChild ? FlexFit.loose : FlexFit.tight,
+                        child: wholeShellScroll
+                            ? SingleChildScrollView(
+                                key: wholeShellScroll && ownsBodyScroll
+                                    ? widget.ownedBodyScrollKey
+                                    : null,
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    modalHeader,
+                                    SizedBox(height: gap),
+                                    modalBody,
+                                    if (modalActions != null && !ownsBodyScroll) ...[
+                                      SizedBox(height: gap),
+                                      modalActions,
+                                    ],
+                                  ],
+                                ),
+                              )
+                            : widget.scrollChild
+                                ? SingleChildScrollView(child: modalBody)
+                                : modalBody,
+                      ),
+                      if (!wholeShellScroll && modalActions != null) ...[
+                        SizedBox(height: gap),
+                        modalActions,
+                      ],
+                      if (wholeShellScroll && ownsBodyScroll &&
+                          modalActions != null) ...[
+                        SizedBox(height: gap),
+                        modalActions,
+                      ],
+                    ],
+                  );
+                },
               ),
             ),
           ],
@@ -1248,6 +1466,22 @@ class _ModalDefaultHeader extends StatelessWidget {
   final Widget? iconWidget;
   final SettingsService settings;
   final bool compact;
+
+  static TextStyle titleStyle(SettingsService settings, bool compact) =>
+      TextStyle(
+        color: settings.text,
+        fontSize: compact ? 18 : 21,
+        fontWeight: FontWeight.w900,
+        fontFamily: AppFonts.headFor(settings),
+        height: 1.0,
+      );
+
+  static TextStyle subtitleStyle(SettingsService settings) => TextStyle(
+        color: settings.muted,
+        fontSize: 11,
+        fontWeight: FontWeight.w600,
+        height: 1.2,
+      );
 
   @override
   Widget build(BuildContext context) {
@@ -1309,37 +1543,17 @@ class _ModalDefaultHeader extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
-                SizedBox(
-                  width: double.infinity,
-                  child: FittedBox(
-                    fit: BoxFit.scaleDown,
-                    alignment: Alignment.centerLeft,
-                    child: Text(
-                      title,
-                      maxLines: 1,
-                      softWrap: false,
-                      style: TextStyle(
-                        color: settings.text,
-                        fontSize: compact ? 18 : 21,
-                        fontWeight: FontWeight.w900,
-                        fontFamily: AppFonts.headFor(settings),
-                        height: 1.0,
-                      ),
-                    ),
-                  ),
+                Text(
+                  title,
+                  softWrap: true,
+                  style: titleStyle(settings, compact),
                 ),
                 if (subtitle != null && subtitle!.isNotEmpty) ...[
                   SizedBox(height: compact ? 2 : 4),
                   Text(
                     subtitle!,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: settings.muted,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
-                      height: 1.2,
-                    ),
+                    softWrap: true,
+                    style: subtitleStyle(settings),
                   ),
                 ],
               ],
@@ -2709,6 +2923,8 @@ class MasterIntroModal extends StatelessWidget {
       icon: '🏆🗺️',
       title: 'The Master Challenge',
       subtitle: 'Conquer five stages and defeat every boss',
+      compact: MediaQuery.sizeOf(context).width < 360 ||
+          MediaQuery.textScalerOf(context).scale(16) >= 28,
       actions: [
         NeoButton(
           label: 'I am Ready! 🗡️',
@@ -2797,35 +3013,49 @@ class _MasterIntroCopy extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 12),
-        Row(
-          children: [
-            Expanded(
-              child: _MasterBriefStat(
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final stacked = constraints.maxWidth < 330 ||
+                MediaQuery.textScalerOf(context).scale(16) >= 28;
+            final stats = [
+              const _MasterBriefStat(
                 icon: '🗺️',
                 label: 'Journey',
                 value: '5 stages',
                 color: GameConfig.sky,
               ),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: _MasterBriefStat(
+              const _MasterBriefStat(
                 icon: '⚔️',
                 label: 'Quest',
                 value: 'Beat each boss',
                 color: GameConfig.mango,
               ),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: _MasterBriefStat(
+              const _MasterBriefStat(
                 icon: '♥',
                 label: 'Lives',
                 value: '3 hearts',
                 color: GameConfig.coral,
               ),
-            ),
-          ],
+            ];
+            return stacked
+                ? Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (var i = 0; i < stats.length; i++) ...[
+                        if (i > 0) const SizedBox(height: 8),
+                        stats[i],
+                      ],
+                    ],
+                  )
+                : Row(
+                    children: [
+                      for (var i = 0; i < stats.length; i++) ...[
+                        if (i > 0) const SizedBox(width: 8),
+                        Expanded(child: stats[i]),
+                      ],
+                    ],
+                  );
+          },
         ),
         const SizedBox(height: 14),
         _ModalSectionLabel(
@@ -2847,28 +3077,43 @@ class _MasterIntroCopy extends StatelessWidget {
                   : Colors.white.withValues(alpha: 0.82),
             ),
           ),
-          child: SizedBox(
-            width: double.infinity,
-            child: FittedBox(
-              fit: BoxFit.scaleDown,
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  for (var i = 0; i < stages.length; i++) ...[
-                    if (i > 0)
-                      Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 4),
-                        child: Icon(
-                          Icons.chevron_right_rounded,
-                          color: s.muted,
-                          size: 18,
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final compactRoute = constraints.maxWidth < 330 ||
+                  MediaQuery.textScalerOf(context).scale(16) >= 28;
+              final chips = [
+                for (var i = 0; i < stages.length; i++) ...[
+                  if (i > 0)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                      child: Icon(
+                        Icons.chevron_right_rounded,
+                        color: s.muted,
+                        size: 18,
+                      ),
+                    ),
+                  _StageChip(index: i + 1, boss: stages[i].boss),
+                ],
+              ];
+              return compactRoute
+                  ? Wrap(
+                      alignment: WrapAlignment.center,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: 2,
+                      runSpacing: 6,
+                      children: chips,
+                    )
+                  : SizedBox(
+                      width: double.infinity,
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: chips,
                         ),
                       ),
-                    _StageChip(index: i + 1, boss: stages[i].boss),
-                  ],
-                ],
-              ),
-            ),
+                    );
+            },
           ),
         ),
         const SizedBox(height: 12),
@@ -2943,7 +3188,8 @@ class _MasterBriefStat extends StatelessWidget {
           const SizedBox(height: 6),
           Text(
             '$label:',
-            maxLines: 1,
+            maxLines: 2,
+            softWrap: true,
             textAlign: TextAlign.center,
             style: TextStyle(
               color: s.muted,
@@ -3212,14 +3458,18 @@ class _ModalSectionLabel extends StatelessWidget {
           child: Icon(icon, size: 15, color: accent),
         ),
         const SizedBox(width: 8),
-        Text(
-          label,
-          style: TextStyle(
-            color: settings.text,
-            fontFamily: AppFonts.headFor(settings),
-            fontSize: 11,
-            fontWeight: FontWeight.w900,
-            letterSpacing: 0.9,
+        Expanded(
+          child: Text(
+            label,
+            maxLines: 2,
+            softWrap: true,
+            style: TextStyle(
+              color: settings.text,
+              fontFamily: AppFonts.headFor(settings),
+              fontSize: 11,
+              fontWeight: FontWeight.w900,
+              letterSpacing: 0.9,
+            ),
           ),
         ),
       ],
@@ -3512,8 +3762,10 @@ class _ReportBoxRow extends StatelessWidget {
     if (responsive) {
       return LayoutBuilder(builder: (context, constraints) {
         final scale = MediaQuery.textScalerOf(context).scale(13) / 13;
-        if (scale > 1.3 && constraints.maxWidth < 240 * scale &&
-            _compactResultLayout(context) && !row.value.contains('\n') &&
+        if (scale > 1.3 &&
+            constraints.maxWidth < 240 * scale &&
+            _compactResultLayout(context) &&
+            !row.value.contains('\n') &&
             row.value.length <= 12) {
           return Padding(
             padding: const EdgeInsets.symmetric(vertical: 6),
@@ -4197,10 +4449,12 @@ class _CompareResultRow extends StatelessWidget {
         children: [
           Expanded(child: SetupWordFitText(label, style: style)),
           Expanded(
-            child: SetupWordFitText(first, textAlign: TextAlign.center, style: style),
+            child: SetupWordFitText(first,
+                textAlign: TextAlign.center, style: style),
           ),
           Expanded(
-            child: SetupWordFitText(second, textAlign: TextAlign.right, style: style),
+            child: SetupWordFitText(second,
+                textAlign: TextAlign.right, style: style),
           ),
         ],
       ),
@@ -4288,30 +4542,52 @@ class _ResultInfoStrip extends StatelessWidget {
         borderRadius: BorderRadius.circular(16),
         border: Border.all(color: accent.withValues(alpha: 0.18)),
       ),
-      child: Row(
-        children: [
-          Icon(icon, size: 19, color: accent),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              label,
-              style: TextStyle(
-                color: s.muted,
-                fontSize: 11,
-                fontWeight: FontWeight.w800,
-              ),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final stacked = constraints.maxWidth < 320 ||
+              MediaQuery.textScalerOf(context).scale(12) > 15;
+          final labelText = Text(
+            label,
+            softWrap: true,
+            style: TextStyle(
+              color: s.muted,
+              fontSize: 11,
+              fontWeight: FontWeight.w800,
             ),
-          ),
-          const SizedBox(width: 8),
-          Text(
+          );
+          final valueText = Text(
             value,
+            softWrap: true,
+            maxLines: stacked ? 3 : 2,
+            overflow: TextOverflow.visible,
             style: TextStyle(
               color: s.text,
               fontSize: 12,
               fontWeight: FontWeight.w900,
             ),
-          ),
-        ],
+          );
+          return Row(
+            crossAxisAlignment: stacked
+                ? CrossAxisAlignment.start
+                : CrossAxisAlignment.center,
+            children: [
+              Icon(icon, size: 19, color: accent),
+              const SizedBox(width: 8),
+              Expanded(
+                child: stacked
+                    ? Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [labelText, const SizedBox(height: 2), valueText],
+                      )
+                    : labelText,
+              ),
+              if (!stacked) ...[
+                const SizedBox(width: 8),
+                Flexible(child: valueText),
+              ],
+            ],
+          );
+        },
       ),
     );
   }
@@ -4945,12 +5221,20 @@ class _EmptyModalState extends StatelessWidget {
 // ═══════════════════════════════════════════════════════════════
 // Avatar Builder Modal
 // ═══════════════════════════════════════════════════════════════
-class AvatarBuilderModal extends StatelessWidget {
+class AvatarBuilderModal extends StatefulWidget {
   const AvatarBuilderModal({super.key, required this.gs});
   final GameState gs;
 
   @override
+  State<AvatarBuilderModal> createState() => _AvatarBuilderModalState();
+}
+
+class _AvatarBuilderModalState extends State<AvatarBuilderModal> {
+  final _editorKey = GlobalKey();
+
+  @override
   Widget build(BuildContext context) {
+    final gs = widget.gs;
     final s = context.watch<SettingsService>();
     return ModalShell(
       icon: '🎨',
@@ -4958,6 +5242,8 @@ class AvatarBuilderModal extends StatelessWidget {
       subtitle: 'Create a look that feels like you',
       maxHeight: 700,
       scrollChild: false,
+      ownedBodyScrollKey: const Key('avatar-builder-compact-scroll'),
+      compact: MediaQuery.sizeOf(context).height < 520,
       actions: [
         NeoButton(
           label: 'Save Avatar',
@@ -4974,11 +5260,25 @@ class AvatarBuilderModal extends StatelessWidget {
       ],
       child: LayoutBuilder(
         builder: (context, constraints) {
-          final compact = constraints.maxHeight < 300;
-          final editor =
-              _AvatarBuilderEditor(gs: gs, settings: s, compact: compact);
+          // Keep the editor's single owner scrollable whenever the modal body
+          // cannot fit the preview, tabs, picker, and action footer together.
+          final inWholeShellScroll = !constraints.hasBoundedHeight;
+          final highTextScale =
+              MediaQuery.textScalerOf(context).scale(16) >= 28;
+          final compact = inWholeShellScroll ||
+              (highTextScale &&
+                  constraints.hasBoundedHeight &&
+                  constraints.maxHeight > 1 &&
+                  constraints.maxHeight < 520) ||
+              MediaQuery.sizeOf(context).height < 520;
+          final editor = _AvatarBuilderEditor(
+            key: _editorKey,
+            gs: gs,
+            settings: s,
+            compact: compact,
+          );
 
-          return compact
+          return compact && !inWholeShellScroll
               ? SingleChildScrollView(
                   key: const Key('avatar-builder-compact-scroll'),
                   child: editor,
@@ -4992,6 +5292,7 @@ class AvatarBuilderModal extends StatelessWidget {
 
 class _AvatarBuilderEditor extends StatelessWidget {
   const _AvatarBuilderEditor({
+    super.key,
     required this.gs,
     required this.settings,
     required this.compact,
@@ -5243,19 +5544,13 @@ class _AvatarBuilderPreview extends StatelessWidget {
                       ),
                     ),
                     const SizedBox(height: 8),
-                    Row(
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
                       children: [
-                        _AvatarPreviewSlot(
-                          value: avatar.hat,
-                        ),
-                        const SizedBox(width: 8),
-                        _AvatarPreviewSlot(
-                          value: avatar.accessory,
-                        ),
-                        const SizedBox(width: 8),
-                        _AvatarPreviewSlot(
-                          color: bg,
-                        ),
+                        _AvatarPreviewSlot(value: avatar.hat),
+                        _AvatarPreviewSlot(value: avatar.accessory),
+                        _AvatarPreviewSlot(color: bg),
                       ],
                     ),
                   ],
